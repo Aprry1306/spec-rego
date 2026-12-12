@@ -3,12 +3,14 @@
 // and the `default` (L008-default). Until those two land, a chain answers with its first branch alone and a default
 // only beside other definitions, as the evaluation core reads them.
 
+import { catalogueEntry } from './catalogue.js';
 import { Env } from './env.js';
 import { CODES, RegoError, regoError } from './errors.js';
 import { evalBody, evaluate } from './eval.js';
 import { landedRule } from './landed.js';
+import { specialOf } from './registry.js';
 import { textOf } from './text.js';
-import { equal } from './value.js';
+import { equal, holds } from './value.js';
 
 // A conflict error lists at most this many values, and quotes at most this many characters of each.
 const LISTED = 10;
@@ -16,11 +18,138 @@ const QUOTED = 80;
 
 const BUILT = new Set(['ArrayTerm', 'ObjectTerm', 'SetTerm', 'Call']);
 
-/** The values of `rule`'s head under each env of its body: `true` for a head without one. */
+/**
+ * Sets a builtin's error aside (DESIGN.md "Errors"): not strict, the call that raised it
+ * is undefined for that argument combination and evaluation goes on; strict, the error
+ * stops the query as itself. An error already set aside by the evaluation core is not
+ * recorded twice. Every other RegoError (a nested rule's conflict, recursion, a merge
+ * error) passes straight through, so it never falls through to an `else` or a `default`.
+ */
+export function setAside(ctx, err) {
+  const codes = [CODES.evalType, CODES.evalBuiltin];
+  if (!(err instanceof RegoError) || !codes.includes(err.code)) throw err;
+  if (ctx.builtinErrors.at(-1) !== err) ctx.builtinErrors.push(err);
+  if (ctx.strict) throw err;
+}
+
+// The [value, env] pairs of `run()`, a builtin error set aside instead of ending the
+// pairs already given. Each step is asked for apart from the yield, so an error the
+// consumer raises on a pair is never mistaken for the builtin's own.
+function* guardedPairs(ctx, run) {
+  const it = run()[Symbol.iterator]();
+  try {
+    for (;;) {
+      let step;
+      try {
+        step = it.next();
+      } catch (err) {
+        setAside(ctx, err);
+        return;
+      }
+      if (step.done) return;
+      yield step.value;
+    }
+  } finally {
+    it.return?.();
+  }
+}
+
+// How many builtin calls have bound their arguments so far, in this process: the
+// source of each call's own variable names below. It only ever grows, so no two
+// calls share a name, however their envs overlap.
+let builtinCalls = 0;
+
+// The envs of every combination of `terms`' values, left to right, each combination's
+// values bound to `names` in the env it yields, over whatever the terms themselves
+// bound on the way.
+function* combinations(terms, names, env, index = 0) {
+  if (index === terms.length) {
+    yield env;
+    return;
+  }
+  for (const [value, e] of evaluate(terms[index], env)) {
+    yield* combinations(terms, names, e.bind(names[index], value), index + 1);
+  }
+}
+
+/**
+ * The [value, env] pairs of a builtin `call`, one argument combination at a time: a
+ * builtin error the query does not make strict leaves that combination undefined and
+ * the next combination is still tried, as OPA's evalBuiltin does it. The evaluation
+ * core already answers so for the builtins it calls through the catalogue, but its
+ * simple builtins (div, rem, …) throw out of the iteration, killing every later
+ * combination; so each combination is bound to fresh variables first and the call is
+ * run on those, where its error can only end that combination. The variables are
+ * this call's alone (`$builtin<call>_<argument>`, the call numbered as it starts):
+ * a builtin nested in a later argument, a sibling call sharing the env this one
+ * yields, and a recursive call all bind names of their own, so none of them can
+ * rebind an argument this call already bound. `next` is the call's
+ * own evaluation, as an intercept hands it over. A call that is no plain builtin call
+ * (a function, a special such as `assign`/`eq`, an unknown name, a wrong arity) is
+ * handed to `next` untouched.
+ */
+export function* builtinCall(call, env, next) {
+  const name = call.target?.kind === 'builtin' ? call.target.name : null;
+  const entry = name === null ? undefined : catalogueEntry(name);
+  if (entry === undefined || specialOf(name) !== undefined
+    || (call.args.length !== entry.arity && call.args.length !== entry.arity + 1)) {
+    yield* next();
+    return;
+  }
+  const inputs = call.args.slice(0, entry.arity);
+  const ground = inputs.every((term) => term.kind === 'Scalar'
+    || (term.kind === 'Var' && env.isBound(term.name)));
+  if (ground) {
+    yield* guardedPairs(env.ctx, next);
+    return;
+  }
+  const id = builtinCalls++;
+  const names = inputs.map((_, i) => `$builtin${id}_${i}`);
+  const vars = names.map((name) => ({ kind: 'Var', name, text: name }));
+  const bound = { ...call, args: [...vars, ...call.args.slice(entry.arity)] };
+  for (const e of combinations(inputs, names, env)) {
+    yield* guardedPairs(e.ctx, () => evaluate(bound, e));
+  }
+}
+
+/**
+ * The envs of a body literal that is a plain builtin call, through builtinCall above:
+ * the evaluation core runs its simple builtins straight from the literal, past any
+ * call intercept, so a literal of that shape is evaluated as the term it is and holds
+ * where its value holds. Every other literal is handed to `next` untouched.
+ */
+export function* builtinLiteral(literal, env, next) {
+  const term = literal.term;
+  const plain = literal.kind === 'Expr' && term?.kind === 'Call'
+    && term.target?.kind === 'builtin' && specialOf(term.target.name) === undefined;
+  if (!plain) {
+    yield* next();
+    return;
+  }
+  for (const [value, e] of evaluate(term, env)) if (holds(value)) yield e;
+}
+
+/**
+ * The values of `rule`'s head under each env of its body: `true` for a head without one.
+ * A builtin error is set aside per argument combination at the call itself
+ * (builtinCall above), so a head or body that errors under one combination still
+ * answers under the next; an error that reaches here from elsewhere in the head or
+ * body ends that head or body with the values already given.
+ */
 export function* headValues(rule, env) {
-  for (const e of evalBody(rule.body, env)) {
-    if (rule.value === null) yield true;
-    else for (const [value] of evaluate(rule.value, e)) yield value;
+  try {
+    for (const e of evalBody(rule.body, env)) {
+      if (rule.value === null) yield true;
+      else {
+        try {
+          for (const [value] of evaluate(rule.value, e)) yield value;
+        } catch (err) {
+          setAside(env.ctx, err);
+        }
+      }
+    }
+  } catch (err) {
+    setAside(env.ctx, err);
   }
 }
 
