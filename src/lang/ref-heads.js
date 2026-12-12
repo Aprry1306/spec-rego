@@ -57,18 +57,22 @@ function groundKey(mod, rule) {
 
 // A partial-object rule beside a general ref head at one ground prefix defines the same
 // object, its key the last segment of its head: read it as a ref head, its key term now
-// only that segment, before the rule tree groups the two kinds apart.
+// only that segment, before the rule tree groups the two kinds apart. Where a complete
+// rule, a set, a function or a default stands at the same prefix, the prefix is the
+// conflicting-rules error, named for the partial-object rule (`conflicting rules
+// data.test.p[x] found` beside a complete `p`): reading the object rule as a ref head
+// there would name the prefix alone, so it keeps its kind and the error stands as written.
 function prepare(program) {
   const groups = new Map();
   for (const mod of program.modules) {
     for (const rule of mod.rules) {
-      if (rule.default || (rule.kind !== 'ref' && rule.kind !== 'object')) continue;
       const key = groundKey(mod, rule);
       groups.set(key, [...(groups.get(key) ?? []), rule]);
     }
   }
   for (const rules of groups.values()) {
-    if (!rules.some((rule) => rule.kind === 'ref')) continue;
+    if (!rules.some((rule) => rule.kind === 'ref' && !rule.default)) continue;
+    if (rules.some((rule) => rule.default || (rule.kind !== 'ref' && rule.kind !== 'object'))) continue;
     for (const rule of rules) {
       if (rule.kind === 'object') {
         rule.kind = 'ref';

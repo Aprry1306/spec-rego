@@ -146,3 +146,12 @@ test('errors: a builtin error is set aside unless strict, recursion propagates',
     (err) => err.code === 'rego_recursion_error',
   );
 });
+
+test('a complete rule at the prefix of an object and a ref head keeps the conflict name', () => {
+  const modules = ['package test\np := 1\np[x] := 1 if x := "a"\np[x].q := 1 if x := "a"'];
+  assert.throws(
+    () => run(modules, 'x := data.test.p'),
+    (err) => err.code === 'rego_type_error'
+      && err.message === 'conflicting rules data.test.p[x] found',
+  );
+});
