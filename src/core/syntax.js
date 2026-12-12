@@ -20,13 +20,39 @@ export const PUNCTUATION = Object.freeze([
 ]);
 
 /**
+ * The keywords that end a term instead of continuing it: every keyword but `in`, the one keyword that is an
+ * operator. A terminator right after a term is either the keyword itself (`p := 1 if { … } else := 2`, where
+ * `if` opens the body and `else` the chain) or, when an adjacent `.` follows it, a name heading the next rule
+ * (`p := 1` then `else.foo := 2`): the parser core tells the two apart only by position, and both stand where
+ * it has already decided, so the term's own reading must reach them first (core/registry.js).
+ */
+export const TERMINATORS = Object.freeze(KEYWORDS.filter((word) => word !== 'in'));
+
+// Terminators the registry has just yielded to (below): each is answered `undefined` once, by the parser
+// core's immediate re-lookup of the word it put back, and by nothing else. Parsing is synchronous and the
+// yield and the re-lookup are two steps of one turn of the precedence loop, so no other reading can
+// intervene; a word yielded in a speculative reading that is then reset is yielded again when re-read.
+const yieldedTerminators = new Set();
+
+/** The terminator `word`, put back by the registry, ends the term: its next INFIX lookup answers undefined. */
+export function yieldTerminator(word) {
+  yieldedTerminators.add(word);
+}
+
+/**
  * The infix operators of terms, loosest first, as OPA's parser nests them (parseTermIn, parseTermRelation,
  * parseTermOr, parseTermAnd, parseTermArith, parseTermFactor): each binds tighter than the ones above it, and every
  * one is left-associative. `builtin` is the catalogue's builtin the operator calls; `in` is internal.member_2, and
- * `k, v in xs` its three-argument twin internal.member_3, whose parse function is the membership leaf's.
+ * `k, v in xs` its three-argument twin internal.member_3, whose parse function is the membership leaf's. The `.`
+ * at operand power is no operator and calls no builtin: it is where a scalar keyword's ref continues (`true.foo`
+ * in a term, where the parser core has already read `true` as the scalar), and the ref-heads leaf's infix entry
+ * reads it as the ref it heads. A terminator (above) stands at power 0, looser than every operator, so only a
+ * term read at the loosest power reaches it: its entry is no operator either, and exists so the parser core
+ * hands the word to the registry, which re-marks a keyword an adjacent `.` made a name, or puts the keyword
+ * itself back and yields it (yieldTerminator), so the term ends and the word is read where it stands.
  */
-export const INFIX = Object.freeze(
-  Object.fromEntries(
+function infixTable() {
+  const table = Object.fromEntries(
     [
       [10, ['in']],
       [20, ['==', '!=', '<', '<=', '>', '>=']],
@@ -34,9 +60,20 @@ export const INFIX = Object.freeze(
       [40, ['&']],
       [50, ['+', '-']],
       [60, ['*', '/', '%']],
+      [70, ['.']],
     ].flatMap(([power, ops]) => ops.map((op) => [op, Object.freeze({ power, builtin: infixBuiltin(op) })])),
-  ),
-);
+  );
+  for (const word of TERMINATORS) {
+    const entry = Object.freeze({ power: 0, builtin: undefined });
+    Object.defineProperty(table, word, {
+      enumerable: true,
+      get: () => (yieldedTerminators.delete(word) ? undefined : entry),
+    });
+  }
+  return Object.freeze(table);
+}
+
+export const INFIX = infixTable();
 
 /** The binding power of a term's operands: tighter than every infix operator. */
 export const TERM_POWER = 70;
