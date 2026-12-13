@@ -44,15 +44,15 @@ import { nodeDocument } from '../eval/eval/rules.js';
 import { parseExpressionLiteral, parseKeywordDot } from './ref-heads/keyword.js';
 import { entriesNode, insert, materialize, objectNode, setNode, valueNode } from './ref-heads/trie.js';
 
-// The ground prefix a rule's head stands at, as a grouping key: its package, its name and
-// its ground segments, by value.
-function groundKey(mod, rule) {
+// The ground prefix a rule's head stands at: its package, its name and its ground
+// segments, by value.
+function groundOf(mod, rule) {
   const ground = [...mod.package.path.map((seg) => seg.value), rule.ref.head.name];
   for (const seg of rule.ref.path) {
     if (seg.kind !== 'Scalar') break;
     ground.push(seg.value);
   }
-  return JSON.stringify(ground.map(keyOf));
+  return ground;
 }
 
 // A partial-object rule beside a general ref head at one ground prefix defines the same
@@ -62,17 +62,34 @@ function groundKey(mod, rule) {
 // conflicting-rules error, named for the partial-object rule (`conflicting rules
 // data.test.p[x] found` beside a complete `p`): reading the object rule as a ref head
 // there would name the prefix alone, so it keeps its kind and the error stands as written.
+// The same holds where such a rule stands at a prefix above the object and the ref head
+// (`p := 1` above `p.q[x]` and `p.q[y].r`): the error is named for the object rule at
+// its own prefix, and reading it as a ref head would lose that error to the ancestor's
+// value or to an undefined-ref reading of the child.
 function prepare(program) {
+  const entries = [];
   const groups = new Map();
   for (const mod of program.modules) {
     for (const rule of mod.rules) {
-      const key = groundKey(mod, rule);
-      groups.set(key, [...(groups.get(key) ?? []), rule]);
+      const ground = groundOf(mod, rule);
+      entries.push({ rule, ground });
+      const key = JSON.stringify(ground.map(keyOf));
+      let group = groups.get(key);
+      if (group === undefined) {
+        group = { ground, rules: [] };
+        groups.set(key, group);
+      }
+      group.rules.push(rule);
     }
   }
-  for (const rules of groups.values()) {
+  const above = (ground, prefix) => prefix.length < ground.length
+    && prefix.every((seg, i) => keyOf(seg) === keyOf(ground[i]));
+  for (const group of groups.values()) {
+    const { rules } = group;
     if (!rules.some((rule) => rule.kind === 'ref' && !rule.default)) continue;
     if (rules.some((rule) => rule.default || (rule.kind !== 'ref' && rule.kind !== 'object'))) continue;
+    if (entries.some(({ rule, ground }) => (rule.default
+      || (rule.kind !== 'ref' && rule.kind !== 'object')) && above(group.ground, ground))) continue;
     for (const rule of rules) {
       if (rule.kind === 'object') {
         rule.kind = 'ref';

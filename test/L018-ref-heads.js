@@ -155,3 +155,39 @@ test('a complete rule at the prefix of an object and a ref head keeps the confli
       && err.message === 'conflicting rules data.test.p[x] found',
   );
 });
+
+test('a rule above an object and a ref head keeps the conflict name at their prefix', () => {
+  for (const above of ['p := 1', 'p contains 1', 'p(x) := x', 'default p := 0\np := 1 if { false }']) {
+    for (const [order, name] of [
+      ['p.q[x] := 1 if x := "a"\np.q[y].r := 2 if y := "b"', 'x'],
+      ['p.q[y].r := 2 if y := "b"\np.q[x] := 1 if x := "a"', 'y'],
+    ]) {
+      const modules = [`package test\n${above}\n${order}`];
+      for (const query of ['x := data.test.p', 'x := data.test.p.q']) {
+        assert.throws(
+          () => run(modules, query),
+          (err) => err.code === 'rego_type_error'
+            && err.message === `conflicting rules data.test.p.q[${name}] found`,
+          `${above} / ${order} / ${query}`,
+        );
+      }
+    }
+  }
+  const split = [
+    'package test.p\nq := 1',
+    'package test\np.q[x] := 1 if x := "a"\np.q[y].r := 2 if y := "b"',
+  ];
+  assert.throws(
+    () => run(split, 'x := data.test.p.q'),
+    (err) => err.code === 'rego_type_error'
+      && err.message === 'conflicting rules data.test.p.q[x] found',
+  );
+});
+
+test('a complete rule under an object and a ref head still merges into it', () => {
+  const modules = ['package test\np[x] := 1 if x := "a"\np[y].q := 2 if y := "b"\np.c := 3'];
+  assert.equal(
+    run(modules, 'x := data.test.p'),
+    bound('x := data.test.p', '{"a":1,"b":{"q":2},"c":3}'),
+  );
+});
